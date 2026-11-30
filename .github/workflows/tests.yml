@@ -1,0 +1,73 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  macos:
+    name: macOS (Xcode ${{ matrix.xcode }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Oldest supported Xcode, ships Swift 6.2
+          - xcode: "26.0"
+            runner: macos-26
+          - xcode: latest-stable
+            runner: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: ${{ matrix.xcode }}
+      - name: Test
+        run: swift test
+
+  apple-platforms:
+    name: ${{ matrix.platform }}
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [iOS Simulator, tvOS Simulator, watchOS Simulator]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+      - name: Build
+        run: xcodebuild build -scheme SoilSQLite -destination "generic/platform=${{ matrix.platform }}" -quiet
+
+  linux:
+    name: Linux (${{ matrix.image }})
+    runs-on: ubuntu-latest
+    container: swift:${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Swift 6.2 is the minimum supported version
+        image: [6.2-noble, 6.4-noble, 6.4-jammy, 6.4-amazonlinux2023]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test
+        run: swift test
+
+  windows:
+    name: Windows (Swift ${{ matrix.swift }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        swift: [6.2.4, 6.4.3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: compnerd/gha-setup-swift@main
+        with:
+          swift-version: swift-${{ matrix.swift }}-release
+          swift-build: ${{ matrix.swift }}-RELEASE
+      - name: Test
+        run: swift test
