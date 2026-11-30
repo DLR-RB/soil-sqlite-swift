@@ -1,348 +1,185 @@
 import Foundation
-import SQLite
 import Soil
 
 /**
- A SQLite database to store values.
+ A persistent synchronous storage based on SQLite.
 
- The database uses three tables to store all data:
-  - A `paths` table to map paths to integer ids
-  - A `values` table to store all values based on their integer ids
+ Each path is mapped to an integer id in the `ids` table, which stores the path component and the id of the parent node.
+ The samples are stored in the `values` table, clustered by id and time,
+ so that the history of a path is stored contiguously, and the most recent value is found with a single index seek.
+ Values use the native SQLite types (`NULL`, `INTEGER`, `REAL`, `TEXT`, `BLOB`) where possible,
+ while paths, lists and maps are converted with a ``ValueEncoding`` (``BinaryValueEncoding`` by default).
+ Timestamps are stored relative to the reference date of `Date`, which preserves them exactly.
+ See ``SQLiteDatabase`` for the full schema.
+
+ A storage can provide a proxy for a sub-path with ``storage(at:)``,
+ which behaves like a separate storage, but keeps all data below the sub-path of the same database:
+
+ ```swift
+ let storage = try SQLiteStorage(url: url)
+ let app = storage.storage(at: ["app"])
+ app.accept(.integer(1), for: ["a"]) // Stored at ["app", "a"]
+ ```
+
+ - Note: Each path can only have one sample per timestamp. A sample with the same timestamp replaces the previous one.
+ Each write is a separate transaction. Use ``batch(_:)`` to combine many writes into a single transaction, which is much faster:
+
+ ```swift
+ storage.batch {
+     storage.accept(.string("Alice"), for: ["person", "name"])
+     storage.accept(.integer(30), for: ["person", "age"])
+ }
+ ```
+
+ - Note: The `SynchronousStorage` functions can't throw. Errors are reported to the `errorHandler`, and a failed write is rolled back entirely.
+ - Note: The ids are cached in memory, so the database file must not be modified by other connections while it is open.
+   Use ``SQLiteLockingMode/exclusive`` to prevent other connections from accessing the file.
  */
-public actor SQLiteStorage {
+public final class SQLiteStorage: SynchronousStorage, Sendable {
 
-    /// The database connection to retrieve and insert values
-    private let database: SQLite.Connection
+    /// The database shared by the storage and all its proxies
+    private let database: SQLiteDatabase
 
-    /// The interface to the path table to get integer ids for paths
-    private let paths: PathResolver
-
-    /// The interface to the values table
-    private let values: ValueTable
-
-    /// The delegate to receive SQLite errors
-    private weak var delegate: SQLiteErrorDelegate?
+    /// The path in the database where the data of this storage is located
+    public let prefix: Path
 
     /**
-     Create or open a SQLite database using a file name.
-     - Parameter filePath: The path to the SQLite database file
-     - Parameter encoding: The encoding to use for complex values, defaults to JSON
-     - Throws: Errors, if the database could not be connected or if the tables could not be created
+     Open or create a database file.
+     - Parameter url: The url of the database file.
+     - Parameter encoding: The encoding of paths, lists and maps. The same encoding must be used every time the database is opened.
+     - Parameter lockingMode: The access of other connections to the database file while it's open.
+     - Parameter errorHandler: A closure called when an operation fails.
+     - Throws: ``SQLiteStorageError``, if the database can't be opened, is locked by another connection, or has an incompatible schema.
      */
-    public init(filePath: String, encoding: any BlobEncoding = JsonEncoding()) throws {
-        let database = try SQLite.Connection(filePath)
-        try self.init(database: database, encoding: encoding)
+    public convenience init(url: URL, encoding: any ValueEncoding = BinaryValueEncoding(), lockingMode: SQLiteLockingMode = .normal, errorHandler: (@Sendable (any Error) -> Void)? = nil) throws {
+        try self.init(path: url.path(percentEncoded: false), encoding: encoding, lockingMode: lockingMode, errorHandler: errorHandler)
     }
 
     /**
-     Create a storage with an existing database connection.
-     - Parameter database: The database handle
-     - Parameter encoding: The encoding to use for complex values, defaults to JSON
-     - Throws: SQLite errors, if the tables could not be created
+     Open or create a database.
+     - Parameter path: The path of the database file, or `:memory:` for a temporary in-memory database.
+     - Parameter encoding: The encoding of paths, lists and maps. The same encoding must be used every time the database is opened.
+     - Parameter lockingMode: The access of other connections to the database file while it's open. Has no effect for in-memory databases.
+     - Parameter errorHandler: A closure called when an operation fails.
+     - Throws: ``SQLiteStorageError``, if the database can't be opened, is locked by another connection, or has an incompatible schema.
      */
-    public init(database: SQLite.Connection, encoding: any BlobEncoding = JsonEncoding()) throws {
+    public convenience init(path: String = ":memory:", encoding: any ValueEncoding = BinaryValueEncoding(), lockingMode: SQLiteLockingMode = .normal, errorHandler: (@Sendable (any Error) -> Void)? = nil) throws {
+        let database = try SQLiteDatabase(path: path, encoding: encoding, lockingMode: lockingMode, errorHandler: errorHandler)
+        self.init(database: database, prefix: [])
+    }
+
+    /**
+     Create a storage for a sub-path of a database.
+     - Parameter database: The database to store the data in
+     - Parameter prefix: The absolute path in the database where the data of the storage is located
+     */
+    private init(database: SQLiteDatabase, prefix: Path) {
         self.database = database
-        let pathTable = try PathTable(database: database)
-        self.paths = PathResolver(table: pathTable)
-        self.values = try ValueTable(database: database, paths: pathTable, encoding: encoding)
+        self.prefix = prefix
     }
 
     /**
-     Set the delegate to receive SQLite errors.
-     - Parameter delegate: The delegate that should be informed about errors.
+     Get a storage which keeps all data below a sub-path of this storage.
+
+     The returned storage shares the database (including encoding and error handler) with this storage.
+     - Parameter path: The path relative to this storage
+     - Returns: A storage where all paths are relative to `path`
      */
-    public func setDelegate(_ delegate: SQLiteErrorDelegate) {
-        self.delegate = delegate
+    public func storage(at path: Path) -> SQLiteStorage {
+        SQLiteStorage(database: database, prefix: prefix + path)
     }
 
-    // MARK: Save value
+    // MARK: Batches
 
     /**
-     Actor-isolated function to store a tree.
+     Perform multiple operations in a single transaction.
 
-     - Note: If some samples fail to insert, then the other samples will still be inserted
-       in a "best-effort" manner. The error delegate will be called with information about failed operations.
-     - Parameter tree: The tree to store
-     - Parameter path: The path associated with the samples
-     */
-    private func store(_ tree: SampleTree, for path: Path) {
-        // Run all operations of the request in a deferred transaction to increase speed
-        // The transaction will only be started when an actual read/write occurs
-        transaction(path: path) {
-            guard let node = node(for: path) else {
-                return
-            }
-            save(tree, for: node)
-        }
-    }
+     Every write of a storage is a separate transaction, which writes at least one page to the database file.
+     Combining writes into a batch makes them much faster, e.g. when setting multiple related values:
 
-    /**
-     Save a tree within a node.
-     - Parameter tree: The tree to save
-     - Parameter node: The node where the tree should be inserted.
-     - Note: The samples are inserted in a "best-effort" manner, and the error delegate is called with all errors.
-     */
-    private func save(_ tree: SampleTree, for node: Node) {
-        // First insert the samples at this node
-        values.upsert(samples: tree.samples, for: node.id, delegate: delegate)
+     ```swift
+     storage.batch {
+         storage.accept(.string("Alice"), for: ["person", "name"])
+         storage.accept(.integer(30), for: ["person", "age"])
+     }
+     ```
 
-        // Then traverse to the child nodes
-        for (component, subTree) in tree.children {
-            do {
-                let childNode = try paths.select(component, of: node)
-                // Recurse into each child, until the tree is saved
-                save(subTree, for: childNode)
-            } catch {
-                // We notify the delegate about the error, but we continue to save as much data as possible.
-                // It can always be completed by saving the same data again due to the upsert logic.
-                delegate?.storage(didFail: .readOrWritePathInformation, for: nil, id: node.id, with: error)
-            }
-        }
-    }
+     The operations behave as if they were performed separately:
+     Reads observe all previous writes of the batch, and a failed write is rolled back alone and reported to the error handler.
+     The batch applies to all proxies of the same database, and batches can be nested.
 
-    // MARK: Get value
-
-    /**
-     Get a tree in an interval for a node.
-     - Parameter node: The node for which to get the tree.
-     - Parameter start: The start of the requested interval (exclusive, defaults to `nil`, meaning from beginning of time)
-     - Parameter end: The end of the requested interval (inclusive, defaults to `nil`, meaning to end of time)
-     - Parameter depth: The number of levels below the path to include in the result
-     - Parameter limitPerNode: The maximum number of values to return for each node of the tree (defaults to `nil`, e.g. no limit)
-     - Returns: The tree with the given depth, limited to the maximum count per node, for the requested interval.
-     - Note: The function may return an incomplete tree if the database has errors while fetching some samples.
-       The error delegate will be called with all errors that occured, and all accessible samples and paths will be returned (best-effort).
-     */
-    private func tree(for node: Node, from start: Timestamp?, to end: Timestamp?, depth: Int?, limitPerNode: Int?) -> SampleTree {
-        let samples = values.samples(for: node.id, from: start, to: end, limit: limitPerNode, delegate: delegate)
-
-        // End the recursion if the depth is reached
-        if depth == 0 {
-            return ImmutableSampleTree(samples: samples)
-        }
-
-        // Ensure that all children are available to continue the recursion
-        // We continue in a best-effort manner if the fetch failed
-        fetchChildrenIfNeeded(for: node)
-
-        let childDepth = depth - 1
-        let children: [PathComponent : SampleTree] = node.children.mapValues { child in
-            tree(for: child, from: start, to: end, depth: childDepth, limitPerNode: limitPerNode)
-        }
-        return ImmutableSampleTree(samples: samples, children: children)
-    }
-
-    // MARK: Delete
-
-    /**
-     Actor-isolated function to delete samples in an interval.
-     - Parameter path: The path of the node targeted for the delete.
-     - Parameter start: The start of the interval to delete (exclusive, defaults to `nil`, meaning from beginning of time)
-     - Parameter end: The end of the interval to delete (inclusive, defaults to `nil`, meaning to end of time)
-     - Parameter depth: The number of levels to include for deletion below the given path
-     - Note: The deletion request may only be partially completed, if the deletion of samples produces errors.
-       In this case the error delegate is informed about the errors, and the accessible data is deleted (best-effort).
-       It is always possible to run the same request again to finish deletion of the remaining samples.
-     */
-    private func delete(path: Path, from start: Timestamp?, to end: Timestamp?, depth: Int?) {
-        transaction(path: path) {
-            guard let node = existingNode(for: path) else {
-                // If the node doesn't exist, then there is no data to delete
-                return
-            }
-            delete(node: node, from: start, to: end, depth: depth)
-        }
-    }
-
-    /**
-     Delete a tree based on a node.
-     - Parameter node: The node targeted for the delete.
-     - Parameter start: The start of the interval to delete (exclusive, defaults to `nil`, meaning from beginning of time)
-     - Parameter end: The end of the interval to delete (inclusive, defaults to `nil`, meaning to end of time)
-     - Parameter depth: The number of levels to include for deletion below the given path
-     - Note: The deletion request may only be partially completed, if the deletion of samples produces errors.
-       In this case the error delegate is informed about the errors, and the accessible data is deleted (best-effort).
-       It is always possible to run the same request again to finish deletion of the remaining samples.
-     */
-    private func delete(node: Node, from start: Timestamp?, to end: Timestamp?, depth: Int?) {
-        deleteSamples(at: node.id, from: start, to: end)
-
-        // End the recursion if the depth is reached
-        if depth == 0 {
-            return
-        }
-
-        // Ensure that all children are available to continue the recursion
-        // We continue in a best-effort manner if the fetch failed
-        fetchChildrenIfNeeded(for: node)
-
-        let childDepth = depth - 1
-        for child in node.children.values {
-            delete(node: child, from: start, to: end, depth: childDepth)
-        }
-    }
-
-    /**
-     Attempt to delete samples for a node in an interval
-     - Parameter pathId: The integer id of the path
-     - Parameter start: The start of the interval to delete (exclusive, defaults to `nil`, meaning from beginning of time)
-     - Parameter end: The end of the interval to delete (inclusive, defaults to `nil`, meaning to end of time)
-     - Note: If the deletion fails, then the error delegate will be called.
-     */
-    private func deleteSamples(at pathId: Int, from start: Timestamp?, to end: Timestamp?) {
-        do {
-            try values.delete(for: pathId, from: start, to: end)
-        } catch {
-            delegate?.storage(didFail: .deleteSamples, for: nil, id: pathId, with: error)
-        }
-    }
-
-    // MARK: Transaction
-
-    /**
-     Run a deferred transaction that produces some value.
-     - Parameter path: The path associated with this transaction, to use when errors occur
-     - Parameter block: A closure to run SQL statements within the transaction.
-         The transaction will be committed when the block returns. The block
-         must throw to roll the transaction back.
-     - Returns: The result of the block, or `nil` if the transaction fails.
-     - Note: If an error occurs within the transaction, then the error delegate is called, and `nil` is returned.
-     */
-    private func transaction<T>(path: Path? = nil, block: () -> T?) -> T? {
-        do {
-            return try database.transaction(block: block)
-        } catch {
-            delegate?.storage(didFail: .transaction, for: path, id: nil, with: error)
-            return nil
-        }
-    }
-
-    // MARK: Node operations
-
-    /**
-     Attempt to get the tree node for a path.
-     - Parameter path: The path of the node to get.
-     - Returns: The node, if it could be found or created, or `nil`, if an error occured
-     - Note: The error delegate will be called if the node could not be fetched or created
-     */
-    private func node(for path: Path) -> Node? {
-        do {
-            return try paths.node(for: path)
-        } catch {
-            delegate?.storage(didFail: .readOrWritePathInformation, for: path, id: nil, with: error)
-            return nil
-        }
-    }
-
-    /**
-     Get a node for a path, if it already exists.
-     - Parameter path: The path of the node
-     - Returns: The node, if it already exists, or `nil`.
-     - Note: The error delegate is called if the fetch fails, and `nil` is returned.
-     */
-    private func existingNode(for path: Path) -> Node? {
-        do {
-            return try paths.existingNode(for: path)
-        } catch {
-            delegate?.storage(didFail: .readOrWritePathInformation, for: path, id: nil, with: error)
-            return nil
-        }
-    }
-
-    /**
-     Fetch all children of a node for traversal.
-     - Parameter node: The node to populate
-     - Note: If the fetch fails, then the error delegate will be called
-     */
-    private func fetchChildrenIfNeeded(for node: Node) {
-        // Populate the node if needed
-        if node.hasAllChildrenCached {
-            return
-        }
-        do {
-            try paths.fetchAllChildren(for: node)
-        } catch {
-            // If we can't fetch the children, then we inform the delegate
-            // We still continue the request, to at least return all possible data
-            delegate?.storage(didFail: .readOrWritePathInformation, for: nil, id: node.id, with: error)
-        }
-    }
-}
-
-// MARK: Storage
-
-extension SQLiteStorage: Storage {
-
-    /**
-     Receive a request to store a tree for a path.
-
-     The provided tree can contain multiple samples for each node, and be of arbitrary depth.
-
-     Existing samples (same path and timestamp) will be overwritten with the new value (upsert).
-     - Parameter tree: The tree to store.
-     - Parameter path: The path of the root node of the provided tree
-     - Returns: A request handle, to optionally wait until the data is stored.
-     - Note: The data may be only partially saved, if errors occur during insert.
-       In this case the error delegate will be called with the errors, and all accessible samples will be saved (best-effort).
-       It is always possible to store the same data again to complete the save.
+     All operations of the batch must be performed on the calling thread.
+     Other threads wait until the batch is completed, so the error handler must not wait for other threads that access the storage.
+     - Parameter body: The operations to perform
+     - Returns: The result of `body`
+     - Throws: The error thrown by `body`, in which case all changes of the batch are rolled back.
+       Errors when committing the batch are reported to the error handler, and roll back all changes of the batch.
      */
     @discardableResult
-    public nonisolated func accept(_ tree: SampleTree, for path: Path) -> any Request {
-        // Call the actor-isolated function in an async task to prevent data races
-        AsyncRequest {
-            await self.store(tree, for: path)
-        }
+    public func batch<T, E: Error>(_ body: () throws(E) -> T) throws(E) -> T {
+        try database.batch(body)
     }
 
+    // MARK: Provider
+
     /**
-     Read a data tree for a given path within a given interval.
+     Get the samples of a path and its descendants.
 
-     This is the singular function to serve all data retrieval needs.
-
-     The sort order of the result is:
-     - ascending, if `end = nil`
-     - descending, if `end != nil` and `start = nil`
-     - ascending, if `start < end`
-     - descending, if `start > end`
-
-     The `limitPerNode` is applied in sort order.
-
-     - Parameter path: The requested path.
-     - Parameter start: The start of the requested interval (exclusive, defaults to `nil`, meaning from beginning of time)
-     - Parameter end: The end of the requested interval (inclusive, defaults to `nil`, meaning to end of time)
-     - Parameter depth: The number of levels below the path to include in the result
-     - Parameter limitPerNode: The maximum number of values to return for each node of the tree (defaults to `nil`, e.g. no limit)
-     - Returns: The tree with the given depth, limited to the maximum count per node, for the requested interval.
-       The tree will be empty, if the database transaction fails, or if the node lookup for the path fails
-     - Note: The function may return an incomplete tree if the database has errors while fetching some samples.
-       The error delegate will be called with all errors that occured, and all accessible samples and paths will be returned (best-effort).
+     `start` is exclusive and `end` is inclusive. If `start > end`, the interval is reversed,
+     so that `end` is the inclusive lower bound and `start` the exclusive upper bound.
+     If a limit is given, the oldest samples are returned, unless only an `end` is given or the interval is reversed,
+     in which case the most recent samples are returned.
+     - Parameter path: The path relative to ``prefix``
+     - Parameter start: The start of the time interval, or `nil` for no bound
+     - Parameter end: The end of the time interval, or `nil` for no bound
+     - Parameter depth: The number of levels below `path` to include, or `nil` for the full tree
+     - Parameter limitPerNode: The maximum number of samples per node, or `nil` for no limit
+     - Returns: The samples, or an empty tree if the path doesn't exist or an error occurred
      */
-    public func tree(for path: Path, from start: Timestamp?, to end: Timestamp?, depth: Int?, limitPerNode: Int?) async -> SampleTree {
-        transaction(path: path) {
-            guard let node = existingNode(for: path) else {
-                // Return an empty tree if the node lookup fails
-                return nil
-            }
-            return tree(for: node, from: start, to: end, depth: depth, limitPerNode: limitPerNode)
-        } ?? ImmutableSampleTree() // Return an empty tree if the transaction fails
+    public func tree(for path: Path, from start: Timestamp?, to end: Timestamp?, depth: Int?, limitPerNode: Int?) -> any SampleTree {
+        let result = database.synchronized {
+            try $0.tree(for: prefix + path, from: start, to: end, depth: depth, limit: limitPerNode)
+        }
+        return result ?? ImmutableSampleTree()
     }
 
+    // MARK: Receiver
+
     /**
-     Delete data from the storage.
-     - Parameter path: The path of the node targeted for the delete.
-     - Parameter start: The start of the interval to delete (exclusive, defaults to `nil`, meaning from beginning of time)
-     - Parameter end: The end of the interval to delete (inclusive, defaults to `nil`, meaning to end of time)
-     - Parameter depth: The number of levels to include for deletion below the given path
-     - Returns: A request that can be used to wait until completion
-     - Note: The deletion request may only be partially completed, if the deletion of samples produces errors.
-       In this case the error delegate is informed about the errors, and the accessible data is deleted (best-effort).
-       It is always possible to run the same request again to finish deletion of the remaining samples.
+     Save a tree of samples.
+
+     The tree is written in a single transaction, which is rolled back entirely if an error occurs.
+     Samples with the same path and timestamp as an existing sample replace it.
+     - Parameter tree: The samples to save
+     - Parameter path: The path of the tree relative to ``prefix``
+     - Returns: A completed request, since the samples are written synchronously
      */
     @discardableResult
-    public nonisolated func delete(path: Path, from start: Timestamp?, to end: Timestamp?, depth: Int?) -> any Request {
-        // Call the actor-isolated function in an async task to prevent data races
-        AsyncRequest {
-            await self.delete(path: path, from: start, to: end, depth: depth)
+    public func accept(_ tree: any SampleTree, for path: Path) -> any Request {
+        database.synchronized {
+            try $0.accept(tree, for: prefix + path)
         }
+        return CompletedRequest()
+    }
+
+    // MARK: Storage
+
+    /**
+     Delete the samples of a path and its descendants.
+
+     The time interval follows the same rules as ``tree(for:from:to:depth:limitPerNode:)``.
+     Descendants of `path` which no longer contain any samples are removed.
+     - Parameter path: The path relative to ``prefix``
+     - Parameter start: The start of the time interval, or `nil` for no bound
+     - Parameter end: The end of the time interval, or `nil` for no bound
+     - Parameter depth: The number of levels below `path` to include, or `nil` for the full tree
+     - Returns: A completed request, since the samples are deleted synchronously
+     */
+    @discardableResult
+    public func delete(path: Path, from start: Timestamp?, to end: Timestamp?, depth: Int?) -> any Request {
+        database.synchronized {
+            try $0.delete(path: prefix + path, from: start, to: end, depth: depth)
+        }
+        return CompletedRequest()
     }
 }
