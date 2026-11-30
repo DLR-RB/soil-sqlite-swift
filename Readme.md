@@ -1,7 +1,7 @@
 # SoilSQLite
 
 A persistent [SOIL](https://github.com/DLR-RB/soil-core-swift) storage based on SQLite,
-which can also be used with [SoilModel](https://github.com/christophhagen/soil-model).
+with optional persistence of large data in separate files.
 
 `SQLiteStorage` conforms to `SynchronousStorage` from SOIL, so it can replace `InMemorySynchronousStorage` without other changes.
 Since a `SynchronousStorage` is also a SOIL `Storage`, the database can be shared with all other SOIL components.

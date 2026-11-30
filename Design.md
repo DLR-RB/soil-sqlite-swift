@@ -5,7 +5,7 @@ and notes on the implementation. See the [Readme](Readme.md) for usage.
 
 ## Motivation
 
-Some SOIL clients (e.g. [SoilModel](https://github.com/christophhagen/soil-model)) require a `SynchronousStorage`:
+Some SOIL clients require a `SynchronousStorage`:
 a SOIL `Storage` with synchronous reads, which applies writes and deletes before returning.
 SOIL only provides `InMemorySynchronousStorage`, which is intended for tests and prototypes.
 SoilSQLite provides a persistent storage with the same semantics, with the following goals:
