@@ -16,15 +16,15 @@ struct SQLiteStorageTests {
         try SQLiteStorage(errorHandler: { Issue.record($0) })
     }
 
-    private var testTree: ImmutableSampleTree {
-        ImmutableSampleTree(
+    private var testTree: SampleTree {
+        SampleTree(
             samples: (1...5).map { Sample(value: .integer($0), timestamp: time(Double($0))) },
             children: [
-                "a": ImmutableSampleTree(
+                "a": SampleTree(
                     samples: [Sample(value: .string("x"), timestamp: time(2)), Sample(value: .string("y"), timestamp: time(4))],
-                    children: ["b": ImmutableSampleTree(sample: Sample(value: .integer(9), timestamp: time(3)))]
+                    children: ["b": SampleTree(sample: Sample(value: .integer(9), timestamp: time(3)))]
                 ),
-                "c": ImmutableSampleTree(children: ["d": ImmutableSampleTree(sample: Sample(value: .double(1.5), timestamp: time(1)))]),
+                "c": SampleTree(children: ["d": SampleTree(sample: Sample(value: .double(1.5), timestamp: time(1)))]),
             ]
         )
     }
@@ -66,18 +66,26 @@ struct SQLiteStorageTests {
     }
 
     @Test("Delete intervals", arguments: [
-        (nil, nil, 0),
-        (nil, 3.0, 0),
-        (2.0, nil, nil),
-        (1.0, 4.0, 1),
-        (4.0, 1.0, nil),
-        (nil, nil, nil),
-        (nil, nil, 1),
-    ] as [(Double?, Double?, Int?)])
-    func delete(start: Double?, end: Double?, depth: Int?) throws {
+        (nil, nil, 0, nil),
+        (nil, 3.0, 0, nil),
+        (2.0, nil, nil, nil),
+        (1.0, 4.0, 1, nil),
+        (4.0, 1.0, nil, nil),
+        (nil, nil, nil, nil),
+        (nil, nil, 1, nil),
+        (2.0, 2.0, nil, nil),
+        (nil, nil, nil, 1),
+        (nil, nil, nil, 0),
+        (nil, 3.5, nil, 2),
+        (1.0, nil, nil, 2),
+        (1.0, 4.0, 1, 1),
+        (4.0, 1.0, nil, 2),
+        (nil, nil, 1, 10),
+    ] as [(Double?, Double?, Int?, Int?)])
+    func delete(start: Double?, end: Double?, depth: Int?, limit: Int?) throws {
         let (storage, reference) = try makeStorages(proxy: true)
-        storage.delete(path: ["root"], from: start.map(time), to: end.map(time), depth: depth)
-        reference.delete(path: ["root"], from: start.map(time), to: end.map(time), depth: depth)
+        storage.delete(path: ["root"], from: start.map(time), to: end.map(time), depth: depth, limitPerNode: limit)
+        reference.delete(path: ["root"], from: start.map(time), to: end.map(time), depth: depth, limitPerNode: limit)
         let expected = reference.tree(for: [], from: nil, to: nil, depth: nil, limitPerNode: nil)
         let result = storage.tree(for: [], from: nil, to: nil, depth: nil, limitPerNode: nil)
         #expect(result.isEqual(to: expected), "\(result)\n!=\n\(expected)")
@@ -280,9 +288,9 @@ struct SQLiteStorageTests {
     func encodingErrors() throws {
         let errors = ErrorCollector()
         let storage = try SQLiteStorage(encoding: FailingEncoding(), errorHandler: { errors.append($0) })
-        let tree = ImmutableSampleTree(children: [
-            "a": ImmutableSampleTree(sample: Sample(value: .integer(1), timestamp: time(1))),
-            "b": ImmutableSampleTree(sample: Sample(value: .list([]), timestamp: time(1))),
+        let tree = SampleTree(children: [
+            "a": SampleTree(sample: Sample(value: .integer(1), timestamp: time(1))),
+            "b": SampleTree(sample: Sample(value: .list([]), timestamp: time(1))),
         ])
         storage.accept(tree, for: [])
         #expect(errors.count == 1)

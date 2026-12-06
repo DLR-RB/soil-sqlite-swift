@@ -199,11 +199,11 @@ public final class SQLiteFileStorage: SynchronousStorage, Sendable {
      - Parameter limitPerNode: The maximum number of samples per node, or `nil` for no limit
      - Returns: The samples, or an empty tree if the path doesn't exist or an error occurred (including missing files)
      */
-    public func tree(for path: Path, from start: Timestamp?, to end: Timestamp?, depth: Int?, limitPerNode: Int?) -> any SampleTree {
+    public func tree(for path: Path, from start: Timestamp?, to end: Timestamp?, depth: Int?, limitPerNode: Int?) -> SampleTree {
         let result = database.synchronized {
             try $0.tree(for: prefix + path, from: start, to: end, depth: depth, limit: limitPerNode)
         }
-        return result ?? ImmutableSampleTree()
+        return result ?? SampleTree()
     }
 
     // MARK: Receiver
@@ -218,7 +218,7 @@ public final class SQLiteFileStorage: SynchronousStorage, Sendable {
      - Returns: A completed request, since the samples are written synchronously
      */
     @discardableResult
-    public func accept(_ tree: any SampleTree, for path: Path) -> any Request {
+    public func accept(_ tree: SampleTree, for path: Path) -> any Request {
         database.synchronized {
             try $0.accept(tree, for: prefix + path)
         }
@@ -230,17 +230,18 @@ public final class SQLiteFileStorage: SynchronousStorage, Sendable {
     /**
      Delete the samples of a path and its descendants, including their files.
 
-     See ``SQLiteStorage/delete(path:from:to:depth:)`` for details.
+     See ``SQLiteStorage/delete(path:from:to:depth:limitPerNode:)`` for details.
      - Parameter path: The path relative to ``prefix``
      - Parameter start: The start of the time interval, or `nil` for no bound
      - Parameter end: The end of the time interval, or `nil` for no bound
      - Parameter depth: The number of levels below `path` to include, or `nil` for the full tree
+     - Parameter limitPerNode: The maximum number of samples to delete per node, in the sort order of reads, or `nil` to delete all samples in the interval
      - Returns: A completed request, since the samples are deleted synchronously
      */
     @discardableResult
-    public func delete(path: Path, from start: Timestamp?, to end: Timestamp?, depth: Int?) -> any Request {
+    public func delete(path: Path, from start: Timestamp?, to end: Timestamp?, depth: Int?, limitPerNode: Int?) -> any Request {
         database.synchronized {
-            try $0.delete(path: prefix + path, from: start, to: end, depth: depth)
+            try $0.delete(path: prefix + path, from: start, to: end, depth: depth, limit: limitPerNode)
         }
         return CompletedRequest()
     }
