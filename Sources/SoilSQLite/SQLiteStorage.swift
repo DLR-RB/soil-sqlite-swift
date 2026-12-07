@@ -8,9 +8,9 @@ import Soil
  The samples are stored in the `values` table, clustered by id and time,
  so that the history of a path is stored contiguously, and the most recent value is found with a single index seek.
  Values use the native SQLite types (`NULL`, `INTEGER`, `REAL`, `TEXT`, `BLOB`) where possible,
- while paths, lists and maps are converted with a ``ValueEncoding`` (``BinaryValueEncoding`` by default).
+ while paths, lists and maps are converted with a `ValueEncoding` (`BinaryValueEncoding` by default).
  Timestamps are stored relative to the reference date of `Date`, which preserves them exactly.
- See ``SQLiteDatabase`` for the full schema.
+ See <doc:StorageFormat> for the full schema.
 
  A storage can provide a proxy for a sub-path with ``storage(at:)``,
  which behaves like a separate storage, but keeps all data below the sub-path of the same database:
