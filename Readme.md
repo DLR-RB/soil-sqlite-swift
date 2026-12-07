@@ -239,3 +239,27 @@ and opening a database) on a database file, and prints the results as Markdown t
 swift run -c release SoilSQLiteBenchmarks           # Full size, about 30 seconds
 swift run -c release SoilSQLiteBenchmarks --quick   # A tenth of the data
 ```
+
+
+## Copyright and license
+
+### Copyright
+
+SOIL Core Implementation in Swift (soil-core-swift)
+
+Copyright 2026 DLR - Deutsches Zentrum für Luft- und Raumfahrt e.V.
+
+This product was developed at DLR - GSOC (German Space Operations Center at the German Aerospace Center DLR, https://www.dlr.de/).
+
+### License
+
+This repository is provided under the [MIT license](LICENSE.txt).
+
+## Contributing
+
+Contributions to this project are welcome.
+You may open issues, fix or expand documentation, provide new functionality or create more and better tests.
+If you have a minor contribution you can open a pull request right away.
+For any major contribution please open an issue first or discuss with the repository maintainer.
+Please also note that you need to fill out and sign a [contributor license agreement](SOIL%20Individual%20Contributor%20Agreement.pdf).
+
