@@ -138,14 +138,15 @@ struct SQLiteFileStorageTests {
         (nil, 3.5, nil, 2),
         (1.0, 4.0, 1, nil),
         (4.0, 1.0, nil, 2),
+        (nil, nil, nil, 2),
     ] as [(Double?, Double?, Int?, Int?)])
     func sameResults(start: Double?, end: Double?, depth: Int?, limit: Int?) throws {
         let location = Location()
         let storage = try makeStorage(at: location).storage(at: ["proxy"])
         let reference = InMemorySynchronousStorage()
-        let tree = ImmutableSampleTree(
+        let tree = SampleTree(
             samples: (1...5).map { Sample(value: .data(Data(repeating: UInt8($0), count: $0 * 10)), timestamp: time(Double($0))) },
-            children: ["a": ImmutableSampleTree(samples: [
+            children: ["a": SampleTree(samples: [
                 Sample(value: .data(large), timestamp: time(2)),
                 Sample(value: .integer(1), timestamp: time(3)),
             ])]
@@ -158,8 +159,8 @@ struct SQLiteFileStorageTests {
         let expected = reference.tree(for: [], from: start, to: end, depth: depth, limitPerNode: limit)
         #expect(result.isEqual(to: expected), "\(result)\n!=\n\(expected)")
 
-        storage.delete(path: [], from: start, to: end, depth: depth)
-        reference.delete(path: [], from: start, to: end, depth: depth)
+        storage.delete(path: [], from: start, to: end, depth: depth, limitPerNode: limit)
+        reference.delete(path: [], from: start, to: end, depth: depth, limitPerNode: limit)
         let remaining = storage.tree(for: [], from: nil, to: nil, depth: nil, limitPerNode: nil)
         #expect(remaining.isEqual(to: reference.tree(for: [], from: nil, to: nil, depth: nil, limitPerNode: nil)))
         // Only the files of remaining values are kept
@@ -167,7 +168,7 @@ struct SQLiteFileStorageTests {
     }
 
     /// Count the data values which are stored in files
-    private func largeValues(in tree: any SampleTree) -> Int {
+    private func largeValues(in tree: SampleTree) -> Int {
         let count = tree.samples.count { sample in
             guard case .data(let data) = sample.value else {
                 return false
@@ -234,7 +235,7 @@ struct SQLiteFileStorageTests {
         storage.batch {
             storage.accept(.data(large), for: ["a"], at: time(1))
             // The file is written before the list fails to encode
-            storage.accept(ImmutableSampleTree(samples: [
+            storage.accept(SampleTree(samples: [
                 Sample(value: .data(large), timestamp: time(1)),
                 Sample(value: .list([]), timestamp: time(2)),
             ]), for: ["b"])

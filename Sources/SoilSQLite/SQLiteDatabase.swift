@@ -392,9 +392,9 @@ final class SQLiteDatabase: @unchecked Sendable {
      - Returns: The samples, or an empty tree if the path doesn't exist
      - Note: See ``TimeBounds`` for the handling of reversed intervals.
      */
-    func tree(for path: Path, from start: Timestamp?, to end: Timestamp?, depth: Int?, limit: Int?) throws -> any SampleTree {
+    func tree(for path: Path, from start: Timestamp?, to end: Timestamp?, depth: Int?, limit: Int?) throws -> SampleTree {
         guard let node = node(for: path) else {
-            return ImmutableSampleTree()
+            return SampleTree()
         }
         let query = SampleQuery(start: start, end: end, limit: limit, encoding: encoding, files: files, statements: statements)
         // A single node needs only one query, which runs in an implicit transaction
@@ -413,14 +413,14 @@ final class SQLiteDatabase: @unchecked Sendable {
      - Parameter query: The query to select the samples of each node
      - Returns: The samples of the node and its descendants
      */
-    private func tree(of node: IdNode, depth: Int?, query: SampleQuery) throws -> any SampleTree {
+    private func tree(of node: IdNode, depth: Int?, query: SampleQuery) throws -> SampleTree {
         let samples = try query.samples(for: node.id)
         if let depth, depth <= 0 {
-            return ImmutableSampleTree(samples: samples)
+            return SampleTree(samples: samples)
         }
         let childDepth = depth.map { $0 - 1 }
         let children = try node.children.mapValues { try tree(of: $0, depth: childDepth, query: query) }
-        return ImmutableSampleTree(samples: samples, children: children)
+        return SampleTree(samples: samples, children: children)
     }
 
     // MARK: Writing
@@ -432,7 +432,7 @@ final class SQLiteDatabase: @unchecked Sendable {
      - Parameter tree: The samples to save
      - Parameter path: The absolute path of the tree
      */
-    func accept(_ tree: any SampleTree, for path: Path) throws {
+    func accept(_ tree: SampleTree, for path: Path) throws {
         try transaction {
             // The nodes along the path are only created if the tree contains samples
             try save(tree) {
@@ -446,7 +446,7 @@ final class SQLiteDatabase: @unchecked Sendable {
      - Parameter tree: The tree to save
      - Parameter resolve: Get the node of the tree. It's only called if the tree contains samples, so that no empty nodes are created.
      */
-    private func save(_ tree: any SampleTree, at resolve: () throws -> IdNode) throws {
+    private func save(_ tree: SampleTree, at resolve: () throws -> IdNode) throws {
         // Resolve the node lazily and at most once, either for the samples or the first child with samples
         var resolved: IdNode?
         func node() throws -> IdNode {
@@ -545,17 +545,28 @@ final class SQLiteDatabase: @unchecked Sendable {
      - Parameter start: The exclusive start of the time interval, or `nil` for no lower bound
      - Parameter end: The inclusive end of the time interval, or `nil` for no upper bound
      - Parameter depth: The number of levels below `path` to include, or `nil` for the full tree
-     - Note: See ``TimeBounds`` for the handling of reversed intervals.
+     - Parameter limit: The maximum number of samples to delete per node, in the sort order of reads, or `nil` to delete all samples in the interval
+     - Note: See ``TimeBounds`` for the handling of reversed intervals, and ``SampleQuery`` for the sort order.
      */
-    func delete(path: Path, from start: Timestamp?, to end: Timestamp?, depth: Int?) throws {
+    func delete(path: Path, from start: Timestamp?, to end: Timestamp?, depth: Int?, limit: Int?) throws {
         guard let node = node(for: path) else {
             return
         }
+        // A limit of zero deletes no samples
+        if let limit, limit <= 0 {
+            return
+        }
         try transaction {
-            let bounds = TimeBounds(start: start, end: end)
-            let statement = bounds.isReversed ? statements.deleteValuesReversed : statements.deleteValues
             var changes = 0
-            try deleteValues(of: node, depth: depth, bounds: bounds, using: statement, changes: &changes)
+            if limit != nil {
+                // Delete exactly the samples that a read with the same parameters would return
+                let query = SampleQuery(start: start, end: end, limit: limit, encoding: encoding, files: files, statements: statements)
+                try deleteValues(of: node, depth: depth, query: query, changes: &changes)
+            } else {
+                let bounds = TimeBounds(start: start, end: end)
+                let statement = bounds.isReversed ? statements.deleteValuesReversed : statements.deleteValues
+                try deleteValues(of: node, depth: depth, bounds: bounds, using: statement, changes: &changes)
+            }
             // Nodes only become empty when values are deleted, and only children are removed
             guard changes > 0, depth.map({ $0 > 0 }) ?? true else {
                 return
@@ -598,6 +609,42 @@ final class SQLiteDatabase: @unchecked Sendable {
         let childDepth = depth.map { $0 - 1 }
         for child in node.children.values {
             try deleteValues(of: child, depth: childDepth, bounds: bounds, using: statement, changes: &changes)
+        }
+    }
+
+    /**
+     Recursively delete the first samples of a node and its children (in the sort order of the query), up to the given depth.
+     - Parameter node: The node to delete the samples of
+     - Parameter depth: The number of levels below `node` to include, or `nil` for the full tree
+     - Parameter query: The query selecting the samples to delete for each node
+     - Parameter changes: Incremented by the number of deleted samples
+     */
+    private func deleteValues(of node: IdNode, depth: Int?, query: SampleQuery, changes: inout Int) throws {
+        // Select the times first, since rows shouldn't be deleted while the select statement is stepping through them
+        for time in try query.times(for: node.id) {
+            if let files {
+                // The file is removed when the transaction is committed
+                try statements.selectFile.use { select in
+                    try select.bind(node.id, at: 1)
+                    try select.bind(time, at: 2)
+                    if try select.step() {
+                        files.remove(select.string(at: 0))
+                    }
+                }
+            }
+            try statements.deleteValue.use { statement in
+                try statement.bind(node.id, at: 1)
+                try statement.bind(time, at: 2)
+                try statement.step()
+            }
+            changes += connection.changes
+        }
+        if let depth, depth <= 0 {
+            return
+        }
+        let childDepth = depth.map { $0 - 1 }
+        for child in node.children.values {
+            try deleteValues(of: child, depth: childDepth, query: query, changes: &changes)
         }
     }
 
@@ -726,6 +773,9 @@ private struct Statements {
     /// Insert a sample, replacing an existing sample with the same id and time
     let insertValue: SQLiteStatement
 
+    /// Delete a single value with id and time
+    let deleteValue: SQLiteStatement
+
     /// Delete values in an interval `(lower, upper]`
     let deleteValues: SQLiteStatement
 
@@ -773,6 +823,7 @@ private struct Statements {
         insertValue = try connection.prepare(#"INSERT OR REPLACE INTO "values" (id, time, type, value) VALUES (?1, ?2, ?3, ?4)"#)
 
         let delete = #"DELETE FROM "values" WHERE id = ?1"#
+        deleteValue = try connection.prepare("\(delete) AND time = ?2")
         deleteValues = try connection.prepare("\(delete) AND time > ?2 AND time <= ?3")
         deleteValuesReversed = try connection.prepare("\(delete) AND time >= ?2 AND time < ?3")
 
@@ -829,7 +880,7 @@ private struct TimeBounds {
  The selection of samples for each node of a tree request.
 
  The ordering determines which samples are returned when a limit is applied:
- - Only an end given, or a reversed interval: the most recent samples, in descending order
+ - No start given, or a reversed interval: the most recent samples, in descending order
  - Otherwise: the oldest samples, in ascending order
  */
 private struct SampleQuery {
@@ -865,8 +916,8 @@ private struct SampleQuery {
         self.limit = limit.map { max(0, $0) } ?? .max
         if bounds.isReversed {
             statement = statements.selectReversed
-        } else if start == nil && end != nil {
-            // Only an end given: descending
+        } else if start == nil {
+            // No start given: descending
             statement = statements.selectDescending
         } else {
             statement = statements.selectAscending
@@ -898,6 +949,27 @@ private struct SampleQuery {
                 samples.append(Sample(value: value, timestamp: time))
             }
             return samples
+        }
+    }
+
+    /**
+     Read the times of the matching samples of a single node, without decoding the values.
+     - Parameter id: The id of the node
+     - Returns: The times of the samples in seconds since the reference date, in the order of the query
+     */
+    func times(for id: Int64) throws -> [Double] {
+        guard limit > 0 else {
+            return []
+        }
+        return try statement.use { statement in
+            try statement.bind(id, at: 1)
+            try statement.bind(bounds.lower, at: 2)
+            try statement.bind(bounds.upper, at: 3)
+            var times: [Double] = []
+            while times.count < limit, try statement.step() {
+                times.append(statement.double(at: 0))
+            }
+            return times
         }
     }
 }

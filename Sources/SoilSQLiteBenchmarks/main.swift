@@ -175,9 +175,9 @@ measure("Live writes (all sensors in one tree)", count: liveTreeWrites, unit: "t
     for index in 0..<liveTreeWrites {
         let time = start.addingTimeInterval(Double(samplesPerSensor + liveWrites / sensorCount + index))
         let children = Dictionary(uniqueKeysWithValues: (0..<sensorCount).map { sensor in
-            ("sensor\(sensor)", ImmutableSampleTree(children: ["temperature": ImmutableSampleTree(sample: Sample(value: .double(22), timestamp: time))]) as any SampleTree)
+            ("sensor\(sensor)", SampleTree(children: ["temperature": SampleTree(sample: Sample(value: .double(22), timestamp: time))]) as SampleTree)
         })
-        sensorStorage.accept(ImmutableSampleTree(children: children), for: ["sensors"])
+        sensorStorage.accept(SampleTree(children: children), for: ["sensors"])
     }
 }
 
@@ -291,7 +291,7 @@ func createContact(_ index: Int, properties: Int = 5, in storage: some Synchrono
 }
 
 /// Read the current values of all contacts
-func allContacts(in storage: some SynchronousStorage) -> [PathComponent: any SampleTree] {
+func allContacts(in storage: some SynchronousStorage) -> [PathComponent: SampleTree] {
     storage.tree(for: ["contacts"], from: nil, to: .current(), depth: 2, limitPerNode: 1).children
 }
 

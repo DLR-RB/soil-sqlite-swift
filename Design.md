@@ -220,7 +220,7 @@ The storage follows the interval rules of SOIL's `Provider` and the behaviour of
 
 | Request | Selected samples | Order |
 | --- | --- | --- |
-| no start, no end | all | ascending |
+| no start, no end | all | descending |
 | no start, end `e` | `time <= e` | descending |
 | start `s`, no end | `time > s` | ascending |
 | `s < e` | `s < time <= e` | ascending |
@@ -242,6 +242,9 @@ took about half of the time of each query.
 ### Deleting
 
 Deleting values runs one `DELETE` per node in the sub-tree (up to the requested depth), using the same interval rules.
+With a `limitPerNode`, the same samples as for a read with the same parameters are deleted:
+the times of the first samples of each node are selected with the sample query (without decoding the values),
+and then deleted one by one with `(id, time)`. A limit of `0` deletes nothing.
 Afterwards, descendants of the target node that no longer contain any values are removed from the `ids` table and the cache:
 
 - The target node itself is never removed, like in the in-memory storage.
