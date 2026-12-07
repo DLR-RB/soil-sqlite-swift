@@ -71,3 +71,31 @@ jobs:
           swift-build: ${{ matrix.swift }}-RELEASE
       - name: Test
         run: swift test
+
+  docs:
+    name: Documentation
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+      - name: Generate symbol graphs
+        # Emit symbol graphs while building only the library target,
+        # since `swift package dump-symbol-graph` also processes the test module
+        run: |
+          mkdir -p .build/symbol-graphs
+          swift build --target SoilSQLite \
+            -Xswiftc -emit-symbol-graph \
+            -Xswiftc -emit-symbol-graph-dir -Xswiftc .build/symbol-graphs \
+            -Xswiftc -symbol-graph-minimum-access-level -Xswiftc public
+      - name: Build documentation
+        run: |
+          mkdir -p .build/docs-symbols .build/docs
+          find .build/symbol-graphs -name "SoilSQLite.symbols.json" -o -name "SoilSQLite@*.symbols.json" | xargs -I{} cp {} .build/docs-symbols/
+          xcrun docc convert Sources/SoilSQLite/SoilSQLite.docc \
+            --additional-symbol-graph-dir .build/docs-symbols \
+            --fallback-display-name SoilSQLite \
+            --fallback-bundle-identifier SoilSQLite \
+            --output-path .build/docs/SoilSQLite.doccarchive \
+            --warnings-as-errors

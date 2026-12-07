@@ -17,7 +17,7 @@ let package = Package(
         ),
     ],
     dependencies: [
-        .package(url: "https://github.com/DLR-RB/soil-core-swift.git", branch: "main"),
+        .package(url: "https://github.com/DLR-RB/soil-core-swift.git", from: "1.0.0"),
         // Provides SQLite on platforms without a system SQLite3 module
         .package(url: "https://github.com/swiftlang/swift-toolchain-sqlite.git", from: "1.0.13"),
     ],

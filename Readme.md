@@ -1,7 +1,14 @@
 # SoilSQLite
 
+[![Tests](https://github.com/DLR-RB/soil-sqlite-swift/actions/workflows/tests.yml/badge.svg)](https://github.com/DLR-RB/soil-sqlite-swift/actions/workflows/tests.yml)
+[![Swift versions](https://img.shields.io/endpoint?url=https%3A%2F%2Fswiftpackageindex.com%2Fapi%2Fpackages%2FDLR-RB%2Fsoil-sqlite-swift%2Fbadge%3Ftype%3Dswift-versions)](https://swiftpackageindex.com/DLR-RB/soil-sqlite-swift)
+[![Platforms](https://img.shields.io/endpoint?url=https%3A%2F%2Fswiftpackageindex.com%2Fapi%2Fpackages%2FDLR-RB%2Fsoil-sqlite-swift%2Fbadge%3Ftype%3Dplatforms)](https://swiftpackageindex.com/DLR-RB/soil-sqlite-swift)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE.txt)
+
 A persistent [SOIL](https://github.com/DLR-RB/soil-core-swift) storage based on SQLite,
 with optional persistence of large data in separate files.
+
+The API documentation is available on the [Swift Package Index](https://swiftpackageindex.com/DLR-RB/soil-sqlite-swift/documentation/soilsqlite).
 
 `SQLiteStorage` conforms to `SynchronousStorage` from SOIL, so it can replace `InMemorySynchronousStorage` without other changes.
 Since a `SynchronousStorage` is also a SOIL `Storage`, the database can be shared with all other SOIL components.
@@ -29,6 +36,10 @@ let value = storage.value(for: ["sensor", "value"]) // .integer(42)
 ## Installation
 
 Add the package to the dependencies of your `Package.swift`, and add the product to your target:
+
+```swift
+.package(url: "https://github.com/DLR-RB/soil-sqlite-swift.git", from: "1.0.0"),
+```
 
 ```swift
 .product(name: "SoilSQLite", package: "soil-sqlite-swift")
